@@ -60,6 +60,19 @@ class Settings(BaseSettings):
     # Live website target verification & authorization
     target_verification_ttl_days: int = Field(default=90, ge=1, le=365)
 
+    # AI Model Provider (Gemini API default; keys never exposed to browser)
+    llm_provider: str = Field(default="gemini")
+    llm_api_key: str | None = Field(default=None)
+    gemini_api_key: str | None = Field(default=None)
+    gemini_model: str = Field(default="gemini-2.5-flash")
+    gemini_api_base_url: str = Field(default="https://generativelanguage.googleapis.com/v1beta")
+    llm_timeout_seconds: int = Field(default=30, ge=5, le=180)
+    llm_max_retries: int = Field(default=2, ge=0, le=5)
+
+    @property
+    def effective_gemini_api_key(self) -> str | None:
+        return self.gemini_api_key or self.llm_api_key
+
     @field_validator("api_v1_prefix")
     @classmethod
     def normalize_prefix(cls, value: str) -> str:

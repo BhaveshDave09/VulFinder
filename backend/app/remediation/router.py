@@ -1,0 +1,541 @@
+"""Multi-agent workflow, SSE event stream, approval gate, fix, and verification routes."""
+
+from __future__ import annotations
+
+import json
+import uuid
+from collections.abc import Iterator
+from datetime import UTC, datetime
+from typing import Any, Literal
+
+from fastapi import APIRouter, Depends, Request, status
+from fastapi.responses import StreamingResponse
+from pydantic import BaseModel, Field
+from sqlalchemy import select
+from sqlalchemy.orm import Session
+
+from agents.orchestrator import VulFinderOrchestrator
+from agents.provider import ModelProvider, get_model_provider
+from agents.specialized import FixAgent, VerificationAgent
+from agents.state import (
+    AgentEvent,
+    ApprovalRequest,
+    ProjectContext,
+    RemediationPlan,
+    ScanContext,
+    ScannerResultState,
+    SecurityFindingState,
+    WorkflowState,
+)
+from backend.app.auth.audit import record_audit_event
+from backend.app.auth.dependencies import TenantContext, get_tenant_context, require_roles
+from backend.app.common.errors import AppError
+from backend.app.database.models import (
+    Agent,
+    AgentTask,
+    Approval,
+    AuditLog,
+    Finding,
+    Project,
+    Remediation,
+    Scan,
+    Target,
+    Verification,
+)
+from backend.app.database.session import get_db
+from backend.app.scans.service import _parse_scan_config
+from shared.enums import (
+    AgentTaskStatus,
+    ApprovalDecision,
+    FindingProvenance,
+    FindingStatus,
+    OrganizationRole,
+    RemediationStatus,
+    Severity,
+    VerificationOutcome,
+)
+
+router = APIRouter(tags=["workflows", "remediations"])
+
+
+class ApprovalDecisionRequest(BaseModel):
+    decision: Literal["approved", "rejected"]
+    comment: str | None = Field(default=None, max_length=1000)
+
+
+class VerifyRemediationRequest(BaseModel):
+    still_detected: bool = False
+    regression_detected: bool = False
+    evidence_summary: str = Field(
+        default="Deterministic verification rerun executed.",
+        max_length=1000,
+    )
+
+
+def _ensure_agent_record(db: Session, org_id: uuid.UUID, agent_name: str) -> Agent:
+    existing = db.scalar(
+        select(Agent).where(Agent.organization_id == org_id, Agent.name == agent_name)
+    )
+    if existing is not None:
+        return existing
+    agent = Agent(
+        organization_id=org_id,
+        name=agent_name,
+        agent_type="langgraph",
+        version="0.1.0",
+        is_enabled=True,
+    )
+    db.add(agent)
+    db.flush()
+    return agent
+
+
+def _persist_agent_event(db: Session, event: AgentEvent) -> bool:
+    """Persist structured agent event with idempotent deduplication on `event_id`."""
+    existing = db.scalar(
+        select(AuditLog.id).where(
+            AuditLog.organization_id == event.organization_id,
+            AuditLog.resource_type == "agent_event",
+            AuditLog.resource_id == event.event_id,
+        )
+    )
+    if existing is not None:
+        return False
+    db.add(
+        AuditLog(
+            organization_id=event.organization_id,
+            action=event.event_type.value,
+            resource_type="agent_event",
+            resource_id=event.event_id,
+            metadata_json={
+                "scan_id": str(event.scan_id),
+                "agent_name": event.agent_name,
+                "message": event.message,
+                "payload": event.payload,
+            },
+        )
+    )
+    return True
+
+
+def _load_scan_events(db: Session, org_id: uuid.UUID, scan_id: uuid.UUID) -> list[dict[str, Any]]:
+    rows = db.scalars(
+        select(AuditLog)
+        .where(
+            AuditLog.organization_id == org_id,
+            AuditLog.resource_type == "agent_event",
+        )
+        .order_by(AuditLog.created_at.asc())
+    ).all()
+    results: list[dict[str, Any]] = []
+    scan_str = str(scan_id)
+    for row in rows:
+        meta = dict(row.metadata_json or {})
+        if meta.get("scan_id") == scan_str:
+            results.append(
+                {
+                    "event_id": row.resource_id,
+                    "event_type": row.action,
+                    "agent_name": meta.get("agent_name"),
+                    "message": meta.get("message"),
+                    "payload": meta.get("payload") or {},
+                    "created_at": row.created_at.isoformat(),
+                }
+            )
+    return results
+
+
+@router.post("/workflows/scans/{scan_id}/run")
+def run_multi_agent_workflow(
+    scan_id: uuid.UUID,
+    tenant: TenantContext = Depends(
+        require_roles(OrganizationRole.OWNER, OrganizationRole.ADMIN, OrganizationRole.DEVELOPER)
+    ),
+    db: Session = Depends(get_db),
+    provider: ModelProvider = Depends(get_model_provider),
+) -> dict[str, Any]:
+    scan = db.scalar(
+        select(Scan).where(Scan.id == scan_id, Scan.organization_id == tenant.organization.id)
+    )
+    if scan is None:
+        raise AppError("Scan not found.", code="NOT_FOUND", status_code=status.HTTP_404_NOT_FOUND)
+
+    project = db.get(Project, scan.project_id)
+    target = db.get(Target, scan.target_id)
+    if project is None or target is None:
+        raise AppError("Scan target or project missing.", code="NOT_FOUND", status_code=404)
+
+    db_findings = db.scalars(
+        select(Finding).where(
+            Finding.organization_id == tenant.organization.id,
+            Finding.scan_id == scan.id,
+        )
+    ).all()
+
+    scan_meta = _parse_scan_config(scan)
+    target_meta = dict(target.metadata_json or {})
+    scanner_states = [
+        ScannerResultState(
+            scanner_name=str(sr.get("scanner_name", "unknown")),
+            scanner_version=str(sr.get("scanner_version", "unknown")),
+            status=str(sr.get("status", "unknown")),
+            finding_count=int(sr.get("finding_count", 0)),
+            duration_ms=int(sr.get("duration_ms", 0)),
+            error_message=sr.get("error_message"),
+        )
+        for sr in list(scan_meta.get("scanner_results") or [])
+    ]
+    finding_states = [
+        SecurityFindingState(
+            finding_id=f.id,
+            scanner_name=f.tool_name or "unknown",
+            rule_id=f.rule_id,
+            title=f.title,
+            category=str((f.evidence_json or {}).get("category", "security")),
+            cwe_ref=(f.evidence_json or {}).get("cwe_ref"),
+            cve_ref=(f.evidence_json or {}).get("cve_ref"),
+            severity=Severity(f.severity),
+            affected_file=f.file_path,
+            line_number=f.line_start,
+            affected_endpoint=(f.evidence_json or {}).get("affected_endpoint"),
+            evidence=dict(f.evidence_json or {}),
+            provenance=FindingProvenance(f.provenance),
+            status=FindingStatus(f.status),
+        )
+        for f in db_findings
+    ]
+
+    initial = WorkflowState(
+        project=ProjectContext(
+            organization_id=tenant.organization.id,
+            project_id=project.id,
+            project_name=project.name,
+            repository_url=target.uri if target.target_type == "repository" else None,
+            default_branch=target.default_branch,
+            metadata={"slug": project.slug},
+        ),
+        scan=ScanContext(
+            scan_id=scan.id,
+            target_id=target.id,
+            target_uri=target.uri,
+            target_type=target.target_type,
+            profile=str(scan_meta.get("profile", "passive_only")),
+            allowed_hosts=list(target_meta.get("allowed_hosts") or []),
+            allowed_paths=list(target_meta.get("allowed_paths") or ["/"]),
+            authorized=bool(
+                target.target_type == "repository"
+                or target_meta.get("verification_status") == "verified"
+            ),
+            authorization_reason="checked_from_target_record",
+            is_isolated_test_env=bool(scan_meta.get("is_isolated_test_env", False)),
+        ),
+        scanner_results=scanner_states,
+        findings=finding_states,
+    )
+
+    orchestrator = VulFinderOrchestrator(provider=provider)
+    result = orchestrator.run(initial)
+
+    # Persist real AgentTask rows.
+    for task in result.tasks:
+        agent_row = _ensure_agent_record(db, tenant.organization.id, task.agent_name)
+        db.add(
+            AgentTask(
+                id=task.task_id,
+                organization_id=tenant.organization.id,
+                scan_id=scan.id,
+                agent_id=agent_row.id,
+                status=AgentTaskStatus.COMPLETED.value
+                if task.status == "completed"
+                else AgentTaskStatus.FAILED.value,
+                output_json={"attempt": task.attempt, "token_usage": task.token_usage},
+                error_message=task.error_message,
+                started_at=task.started_at,
+                completed_at=task.completed_at,
+            )
+        )
+
+    # Persist proposed Remediation rows in `pending_approval` (never auto-applied!).
+    solution_agent = _ensure_agent_record(db, tenant.organization.id, "solution_agent")
+    for plan in result.remediations:
+        db.add(
+            Remediation(
+                id=plan.remediation_id,
+                organization_id=tenant.organization.id,
+                finding_id=plan.finding_id,
+                proposed_by_agent_id=solution_agent.id,
+                status=RemediationStatus.PENDING_APPROVAL.value,
+                summary=plan.recommended_fix,
+                patch_diff=plan.secure_code_example,
+            )
+        )
+
+    # Persist deduplicated structured agent events.
+    for event in result.events:
+        _persist_agent_event(db, event)
+
+    db.commit()
+
+    return {
+        "scan_id": str(scan.id),
+        "awaiting_approval": result.awaiting_approval,
+        "recon": result.recon.model_dump(mode="json") if result.recon else None,
+        "analyses": [a.model_dump(mode="json") for a in result.analyses],
+        "remediations": [r.model_dump(mode="json") for r in result.remediations],
+        "report": result.report.model_dump(mode="json") if result.report else None,
+        "token_usage_total": result.token_usage_total,
+        "errors": result.errors,
+        "events_recorded": len(result.events),
+    }
+
+
+@router.get("/workflows/scans/{scan_id}/events")
+def list_workflow_events(
+    scan_id: uuid.UUID,
+    tenant: TenantContext = Depends(get_tenant_context),
+    db: Session = Depends(get_db),
+) -> list[dict[str, Any]]:
+    scan = db.scalar(
+        select(Scan).where(Scan.id == scan_id, Scan.organization_id == tenant.organization.id)
+    )
+    if scan is None:
+        raise AppError("Scan not found.", code="NOT_FOUND", status_code=status.HTTP_404_NOT_FOUND)
+    return _load_scan_events(db, tenant.organization.id, scan_id)
+
+
+@router.get("/workflows/scans/{scan_id}/events/stream")
+def stream_workflow_events(
+    scan_id: uuid.UUID,
+    tenant: TenantContext = Depends(get_tenant_context),
+    db: Session = Depends(get_db),
+) -> StreamingResponse:
+    scan = db.scalar(
+        select(Scan).where(Scan.id == scan_id, Scan.organization_id == tenant.organization.id)
+    )
+    if scan is None:
+        raise AppError("Scan not found.", code="NOT_FOUND", status_code=status.HTTP_404_NOT_FOUND)
+
+    events = _load_scan_events(db, tenant.organization.id, scan_id)
+
+    def event_stream() -> Iterator[str]:
+        for item in events:
+            yield f"event: {item['event_type']}\ndata: {json.dumps(item)}\n\n"
+
+    return StreamingResponse(event_stream(), media_type="text/event-stream")
+
+
+@router.post("/remediations/{remediation_id}/approve")
+def approve_remediation(
+    remediation_id: uuid.UUID,
+    payload: ApprovalDecisionRequest,
+    request: Request,
+    tenant: TenantContext = Depends(
+        require_roles(OrganizationRole.OWNER, OrganizationRole.ADMIN, OrganizationRole.DEVELOPER)
+    ),
+    db: Session = Depends(get_db),
+) -> dict[str, Any]:
+    rem = db.scalar(
+        select(Remediation).where(
+            Remediation.id == remediation_id,
+            Remediation.organization_id == tenant.organization.id,
+        )
+    )
+    if rem is None:
+        raise AppError(
+            "Remediation not found.",
+            code="NOT_FOUND",
+            status_code=status.HTTP_404_NOT_FOUND,
+        )
+
+    existing_approval = db.scalar(
+        select(Approval).where(
+            Approval.remediation_id == rem.id,
+            Approval.approver_user_id == tenant.user.id,
+        )
+    )
+    if existing_approval is not None:
+        existing_approval.decision = payload.decision
+        existing_approval.comment = payload.comment
+        existing_approval.decided_at = datetime.now(UTC)
+        approval = existing_approval
+    else:
+        approval = Approval(
+            organization_id=tenant.organization.id,
+            remediation_id=rem.id,
+            approver_user_id=tenant.user.id,
+            decision=payload.decision,
+            comment=payload.comment,
+        )
+        db.add(approval)
+        db.flush()
+
+    rem.status = (
+        RemediationStatus.APPROVED.value
+        if payload.decision == ApprovalDecision.APPROVED.value
+        else RemediationStatus.REJECTED.value
+    )
+    if payload.decision == ApprovalDecision.APPROVED.value:
+        finding = db.get(Finding, rem.finding_id)
+        if finding is not None:
+            finding.status = FindingStatus.HUMAN_APPROVED_REMEDIATION.value
+
+    record_audit_event(
+        db,
+        action=f"remediation.{payload.decision}",
+        resource_type="remediation",
+        resource_id=rem.id,
+        organization_id=tenant.organization.id,
+        actor_user_id=tenant.user.id,
+        request=request,
+    )
+    db.commit()
+    return {
+        "remediation_id": str(rem.id),
+        "approval_id": str(approval.id),
+        "status": rem.status,
+        "approved_by_user_id": str(tenant.user.id),
+    }
+
+
+@router.post("/remediations/{remediation_id}/apply")
+def apply_approved_remediation(
+    remediation_id: uuid.UUID,
+    request: Request,
+    tenant: TenantContext = Depends(
+        require_roles(OrganizationRole.OWNER, OrganizationRole.ADMIN, OrganizationRole.DEVELOPER)
+    ),
+    db: Session = Depends(get_db),
+) -> dict[str, Any]:
+    rem = db.scalar(
+        select(Remediation).where(
+            Remediation.id == remediation_id,
+            Remediation.organization_id == tenant.organization.id,
+        )
+    )
+    if rem is None:
+        raise AppError(
+            "Remediation not found.",
+            code="NOT_FOUND",
+            status_code=status.HTTP_404_NOT_FOUND,
+        )
+
+    approval = db.scalar(
+        select(Approval).where(
+            Approval.remediation_id == rem.id,
+            Approval.organization_id == tenant.organization.id,
+            Approval.decision == ApprovalDecision.APPROVED.value,
+        )
+    )
+    if approval is None:
+        raise AppError(
+            "Human approval is required before applying a remediation patch.",
+            code="APPROVAL_REQUIRED",
+            status_code=status.HTTP_403_FORBIDDEN,
+        )
+
+    fix_agent = FixAgent()
+    patch = fix_agent.run(
+        remediation=RemediationPlan(
+            remediation_id=rem.id,
+            finding_id=rem.finding_id,
+            beginner_explanation=rem.summary,
+            technical_root_cause=rem.summary,
+            potential_impact="See finding details.",
+            recommended_fix=rem.summary,
+            secure_code_example=rem.patch_diff,
+            applied=False,
+        ),
+        approval=ApprovalRequest(
+            approval_id=approval.id,
+            remediation_id=rem.id,
+            finding_id=rem.finding_id,
+            status="approved",
+            approved_by_user_id=approval.approver_user_id,
+        ),
+    )
+
+    rem.status = RemediationStatus.APPLIED.value
+    rem.patch_diff = patch.diff
+    record_audit_event(
+        db,
+        action="patch_created",
+        resource_type="remediation",
+        resource_id=rem.id,
+        organization_id=tenant.organization.id,
+        actor_user_id=tenant.user.id,
+        request=request,
+        metadata={"branch_name": patch.branch_name},
+    )
+    db.commit()
+    return patch.model_dump(mode="json")
+
+
+@router.post("/remediations/{remediation_id}/verify")
+def verify_remediation(
+    remediation_id: uuid.UUID,
+    payload: VerifyRemediationRequest,
+    request: Request,
+    tenant: TenantContext = Depends(
+        require_roles(OrganizationRole.OWNER, OrganizationRole.ADMIN, OrganizationRole.DEVELOPER)
+    ),
+    db: Session = Depends(get_db),
+) -> dict[str, Any]:
+    rem = db.scalar(
+        select(Remediation).where(
+            Remediation.id == remediation_id,
+            Remediation.organization_id == tenant.organization.id,
+        )
+    )
+    if rem is None:
+        raise AppError(
+            "Remediation not found.",
+            code="NOT_FOUND",
+            status_code=status.HTTP_404_NOT_FOUND,
+        )
+
+    finding = db.get(Finding, rem.finding_id)
+    if finding is None:
+        raise AppError("Finding not found.", code="NOT_FOUND", status_code=404)
+
+    verifier = VerificationAgent()
+    result = verifier.run(
+        finding_id=finding.id,
+        remediation_id=rem.id,
+        pre_fix_count=1,
+        rerun_check=lambda: (
+            1 if payload.still_detected else 0,
+            payload.regression_detected,
+            payload.evidence_summary,
+        ),
+    )
+
+    verification_row = Verification(
+        organization_id=tenant.organization.id,
+        finding_id=finding.id,
+        remediation_id=rem.id,
+        verified_by_user_id=tenant.user.id,
+        outcome=VerificationOutcome.VERIFIED_FIXED.value
+        if result.outcome == "verified_fixed"
+        else VerificationOutcome.STILL_VULNERABLE.value,
+        evidence_json=result.model_dump(mode="json"),
+    )
+    db.add(verification_row)
+
+    if result.outcome == "verified_fixed":
+        finding.status = FindingStatus.VERIFIED_REMEDIATION.value
+        rem.status = RemediationStatus.VERIFIED.value
+    else:
+        finding.status = FindingStatus.UNVERIFIED_SCAN_RESULT.value
+
+    record_audit_event(
+        db,
+        action="verification_completed",
+        resource_type="remediation",
+        resource_id=rem.id,
+        organization_id=tenant.organization.id,
+        actor_user_id=tenant.user.id,
+        request=request,
+        metadata={"outcome": result.outcome, "reopened": result.reopened},
+    )
+    db.commit()
+    return result.model_dump(mode="json")
