@@ -1,0 +1,33 @@
+/* VulFinder design tokens — single source of truth for palette, spacing, and typography */
+
+:root {
+  /* Surfaces */
+  --vf-bg: #0a0d12;
+  --vf-surface: #11161f;
+  --vf-surface-elevated: #171e2b;
+  --vf-border: #263042;
+
+  /* Text */
+  --vf-text-primary: #f1f5f9;
+  --vf-text-secondary: #94a3b8;
+  --vf-text-muted: #64748b;
+
+  /* Brand & semantic states */
+  --vf-accent: #38bdf8;
+  --vf-accent-hover: #0ea5e9;
+  --vf-severity-critical: #f43f5e;
+  --vf-severity-high: #fb923c;
+  --vf-severity-medium: #facc15;
+  --vf-severity-low: #60a5fa;
+  --vf-status-verified: #34d399;
+  --vf-status-hypothesis: #c084fc;
+
+  /* Geometry */
+  --vf-radius-sm: 0.375rem;
+  --vf-radius-md: 0.625rem;
+  --vf-radius-lg: 0.875rem;
+
+  /* Fonts */
+  --vf-font-sans: "Inter", ui-sans-serif, system-ui, -apple-system, sans-serif;
+  --vf-font-mono: "JetBrains Mono", ui-monospace, SFMono-Regular, Menlo, monospace;
+}
