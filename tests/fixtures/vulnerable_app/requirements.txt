@@ -1,0 +1,3 @@
+# Synthetic fixture dependency manifest for SCA tests (do not install)
+requests==2.19.0
+urllib3==1.24.1
