@@ -67,3 +67,59 @@ class ScanStatus(StrEnum):
     COMPLETED = "completed"
     FAILED = "failed"
     CANCELLED = "cancelled"
+
+
+class OrganizationRole(StrEnum):
+    """Multi-tenant RBAC roles ordered from highest to lowest privilege."""
+
+    OWNER = "owner"
+    ADMIN = "admin"
+    DEVELOPER = "developer"
+    VIEWER = "viewer"
+
+
+class AuthTokenPurpose(StrEnum):
+    EMAIL_VERIFICATION = "email_verification"
+    PASSWORD_RESET = "password_reset"
+
+
+class TargetType(StrEnum):
+    REPOSITORY = "repository"
+    WEB_APP = "web_app"
+    API = "api"
+    CONTAINER_IMAGE = "container_image"
+
+
+class AgentTaskStatus(StrEnum):
+    QUEUED = "queued"
+    RUNNING = "running"
+    COMPLETED = "completed"
+    FAILED = "failed"
+    CANCELLED = "cancelled"
+
+
+class RemediationStatus(StrEnum):
+    PROPOSED = "proposed"
+    PENDING_APPROVAL = "pending_approval"
+    APPROVED = "approved"
+    REJECTED = "rejected"
+    APPLIED = "applied"
+    VERIFIED = "verified"
+
+
+class ApprovalDecision(StrEnum):
+    APPROVED = "approved"
+    REJECTED = "rejected"
+
+
+class VerificationOutcome(StrEnum):
+    VERIFIED_FIXED = "verified_fixed"
+    STILL_VULNERABLE = "still_vulnerable"
+    INCONCLUSIVE = "inconclusive"
+
+
+class IntegrationProvider(StrEnum):
+    GITHUB = "github"
+    GITLAB = "gitlab"
+    SLACK = "slack"
+    JIRA = "jira"

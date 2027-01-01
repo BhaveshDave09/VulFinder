@@ -31,6 +31,22 @@ class Settings(BaseSettings):
     redis_url: str = Field(default="redis://localhost:6379/0")
     secret_key: str = Field(default="change_me_local_dev_only")
     cors_origins: str = Field(default="http://localhost:3000")
+    frontend_base_url: str = Field(default="http://localhost:3000")
+
+    # Session & CSRF cookie settings
+    session_cookie_name: str = Field(default="vulfinder_session")
+    csrf_cookie_name: str = Field(default="vulfinder_csrf")
+    session_ttl_hours: int = Field(default=24, ge=1, le=720)
+    cookie_secure: bool | None = Field(default=None)
+    cookie_samesite: Literal["lax", "strict", "none"] = Field(default="lax")
+    cookie_domain: str | None = Field(default=None)
+
+    # Single-use auth token lifetimes
+    email_verify_token_ttl_hours: int = Field(default=24, ge=1, le=168)
+    password_reset_token_ttl_minutes: int = Field(default=30, ge=5, le=240)
+
+    # Development-only email capture (never enabled in production)
+    expose_dev_email_tokens: bool = Field(default=False)
 
     @field_validator("api_v1_prefix")
     @classmethod
@@ -43,6 +59,13 @@ class Settings(BaseSettings):
     @property
     def cors_origin_list(self) -> list[str]:
         return [origin.strip() for origin in self.cors_origins.split(",") if origin.strip()]
+
+    @property
+    def effective_cookie_secure(self) -> bool:
+        """Secure cookies default ON in staging/production, OFF only in local dev/test."""
+        if self.cookie_secure is not None:
+            return self.cookie_secure
+        return self.environment in {"staging", "production"}
 
 
 @lru_cache(maxsize=1)
