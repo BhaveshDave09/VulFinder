@@ -123,3 +123,34 @@ class IntegrationProvider(StrEnum):
     GITLAB = "gitlab"
     SLACK = "slack"
     JIRA = "jira"
+
+
+class TargetVerificationMethod(StrEnum):
+    DNS_TXT = "dns_txt"
+    HTTP_FILE = "http_file"
+
+
+class TargetVerificationStatus(StrEnum):
+    PENDING = "pending"
+    VERIFIED = "verified"
+    EXPIRED = "expired"
+    REVOKED = "revoked"
+
+
+class ScanPolicy(StrEnum):
+    PASSIVE_ONLY = "passive_only"
+    STANDARD_DAST = "standard_dast"
+    AUTHENTICATED_DAST = "authenticated_dast"
+
+
+SCAN_POLICY_ALLOWED_PROFILES: dict[ScanPolicy, frozenset[ScanPolicy]] = {
+    ScanPolicy.PASSIVE_ONLY: frozenset({ScanPolicy.PASSIVE_ONLY}),
+    ScanPolicy.STANDARD_DAST: frozenset({ScanPolicy.PASSIVE_ONLY, ScanPolicy.STANDARD_DAST}),
+    ScanPolicy.AUTHENTICATED_DAST: frozenset(
+        {
+            ScanPolicy.PASSIVE_ONLY,
+            ScanPolicy.STANDARD_DAST,
+            ScanPolicy.AUTHENTICATED_DAST,
+        }
+    ),
+}

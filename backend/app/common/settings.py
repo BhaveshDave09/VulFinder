@@ -48,6 +48,18 @@ class Settings(BaseSettings):
     # Development-only email capture (never enabled in production)
     expose_dev_email_tokens: bool = Field(default=False)
 
+    # GitHub App integration (minimal permissions; never hardcode private keys)
+    github_app_id: str | None = Field(default=None)
+    github_app_slug: str | None = Field(default=None)
+    github_app_private_key_path: str | None = Field(default=None)
+    github_app_private_key_pem: str | None = Field(default=None)
+    github_webhook_secret: str | None = Field(default=None)
+    github_api_base_url: str = Field(default="https://api.github.com")
+    github_state_ttl_minutes: int = Field(default=15, ge=1, le=60)
+
+    # Live website target verification & authorization
+    target_verification_ttl_days: int = Field(default=90, ge=1, le=365)
+
     @field_validator("api_v1_prefix")
     @classmethod
     def normalize_prefix(cls, value: str) -> str:
