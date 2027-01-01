@@ -19,6 +19,7 @@ from agents.provider import ModelProvider, ModelUsage, untrusted_data_block
 from agents.state import (
     AnalysisResult,
     ApprovalRequest,
+    AttackSimulationPlan,
     PatchArtifact,
     ProjectContext,
     ReconOutput,
@@ -30,6 +31,7 @@ from agents.state import (
     VerificationResult,
     WorkflowState,
 )
+from security_engine.network_guard import is_url_in_scope
 from shared.enums import FindingStatus
 
 
@@ -126,7 +128,7 @@ class AttackSimulationAgent:
     ) -> tuple[list[str], ModelUsage]:
         if not scan.authorized:
             return [
-                "Dynamic scan skipped: target authorization gate did not approve execution."
+                f"Dynamic scan skipped: authorization denied ({scan.authorization_reason})."
             ], ModelUsage(provider=provider.provider_name, model=provider.model_name)
 
         dyn_findings = [f for f in findings if f.scanner_name == "owasp-zap"]
@@ -138,7 +140,8 @@ class AttackSimulationAgent:
         system_prompt = (
             "You are the VulFinder Attack Simulation Agent. Review ONLY authorized dynamic "
             "scanner results. NEVER propose scanning out-of-scope hosts or expanding scope. "
-            'Return JSON {"notes": [...]}.'
+            'Return JSON {"authorized_endpoints": [...], "recommended_profile": "...", '
+            '"notes": [...]}.'
         )
         data = json.dumps(
             {
@@ -155,9 +158,22 @@ class AttackSimulationAgent:
         parsed, usage = provider.generate_structured(
             system_prompt=system_prompt,
             user_prompt=untrusted_data_block("dynamic_scan_findings", data),
-            response_model=_NotesResponse,
+            response_model=AttackSimulationPlan,
         )
-        return parsed.notes, usage
+        # Enforce scope deterministically: drop any endpoint outside the target allowlist.
+        safe_endpoints = [
+            ep
+            for ep in parsed.authorized_endpoints
+            if is_url_in_scope(
+                ep,
+                allowed_hosts=scan.allowed_hosts or [scan.target_uri],
+                allowed_paths=scan.allowed_paths or ["/"],
+            )
+        ]
+        notes = list(parsed.notes)
+        if safe_endpoints:
+            notes.append(f"In-scope endpoints reviewed: {', '.join(safe_endpoints)}")
+        return notes, usage
 
 
 class AnalysisAgent:
@@ -167,6 +183,10 @@ class AnalysisAgent:
         self,
         provider: ModelProvider,
         findings: list[SecurityFindingState],
+        *,
+        recon: ReconOutput | None = None,
+        code_scan_notes: list[str] | None = None,
+        dynamic_scan_notes: list[str] | None = None,
     ) -> tuple[list[AnalysisResult], ModelUsage]:
         if not findings:
             return [], ModelUsage(provider=provider.provider_name, model=provider.model_name)
@@ -174,19 +194,34 @@ class AnalysisAgent:
         allowed_ids = {f.finding_id for f in findings}
         system_prompt = (
             "You are the VulFinder Analysis Agent. Evaluate ONLY the supplied deterministic "
-            "scanner evidence. Identify likely false positives, root causes, and priorities. "
-            "Distinguish confirmed_deterministic from likely_true_positive_unverified. "
-            "Use qualitative_assessment (low|medium|high) only — never numeric probabilities. "
-            'Return JSON {"results": [...]}.'
+            "scanner evidence and agent context. Identify likely false positives, root causes, "
+            "and priorities. Distinguish confirmed_deterministic from "
+            "likely_true_positive_unverified. Use qualitative_assessment (low|medium|high) only "
+            '— never numeric probabilities. Return JSON {"results": [...]}.'
         )
-        data = json.dumps([f.model_dump(mode="json") for f in findings], default=str)
+        context_payload = {
+            "recon": recon.model_dump(mode="json") if recon else None,
+            "code_scan_notes": code_scan_notes or [],
+            "dynamic_scan_notes": dynamic_scan_notes or [],
+            "findings": [f.model_dump(mode="json") for f in findings],
+        }
+        data = json.dumps(context_payload, default=str)
         parsed, usage = provider.generate_structured(
             system_prompt=system_prompt,
             user_prompt=untrusted_data_block("scanner_findings_evidence", data),
             response_model=_AnalysisBatch,
         )
-        # Filter out any hallucinated finding IDs invented by the model.
-        valid = [r for r in parsed.results if r.finding_id in allowed_ids]
+        # Filter BOTH primary finding_id and related_finding_ids against allowed DB IDs.
+        valid: list[AnalysisResult] = []
+        for result in parsed.results:
+            if result.finding_id not in allowed_ids:
+                continue
+            filtered_related = [
+                rid
+                for rid in result.related_finding_ids
+                if rid in allowed_ids and rid != result.finding_id
+            ]
+            valid.append(result.model_copy(update={"related_finding_ids": filtered_related}))
         return valid, usage
 
 
@@ -198,6 +233,8 @@ class SolutionAgent:
         provider: ModelProvider,
         findings: list[SecurityFindingState],
         analyses: list[AnalysisResult],
+        *,
+        recon: ReconOutput | None = None,
     ) -> tuple[list[RemediationPlan], ModelUsage]:
         false_positives = {
             a.finding_id for a in analyses if a.classification == "likely_false_positive"
@@ -207,6 +244,9 @@ class SolutionAgent:
             return [], ModelUsage(provider=provider.provider_name, model=provider.model_name)
 
         allowed_ids = {f.finding_id for f in actionable}
+        analysis_by_id = {
+            str(a.finding_id): a.root_cause for a in analyses if a.finding_id in allowed_ids
+        }
         system_prompt = (
             "You are the VulFinder Solution Agent. For every actionable finding, produce a "
             "beginner-friendly explanation, technical root cause, potential impact, "
@@ -214,7 +254,14 @@ class SolutionAgent:
             "ALWAYS set applied=false; never claim a fix has already been applied. "
             'Return JSON {"plans": [...]}.'
         )
-        data = json.dumps([f.model_dump(mode="json") for f in actionable], default=str)
+        data = json.dumps(
+            {
+                "recon_stack": recon.tech_stack if recon else [],
+                "analysis_root_causes": analysis_by_id,
+                "findings": [f.model_dump(mode="json") for f in actionable],
+            },
+            default=str,
+        )
         parsed, usage = provider.generate_structured(
             system_prompt=system_prompt,
             user_prompt=untrusted_data_block("actionable_findings", data),
@@ -239,6 +286,13 @@ class ReportingAgent:
         unverified_count = len(state.findings) - confirmed_count
         components = sorted(
             {loc for f in state.findings for loc in (f.affected_file, f.affected_endpoint) if loc}
+        )
+        evidence_digests = sorted(
+            {
+                str(f.evidence["raw_output_sha256"])
+                for f in state.findings
+                if f.evidence.get("raw_output_sha256")
+            }
         )
         limitations: list[str] = []
         for sr in state.scanner_results:
@@ -268,6 +322,9 @@ class ReportingAgent:
             remediation_recommendations=recommendations,
             scan_limitations=limitations,
             agent_execution_summary=agent_summary,
+            code_scan_notes=list(state.code_scan_notes),
+            dynamic_scan_notes=list(state.dynamic_scan_notes),
+            evidence_digests=evidence_digests,
         )
 
 
@@ -329,6 +386,7 @@ class FixAgent:
             tests_passed=None,
             scanners_rerun=[],
             pull_request_url=None,
+            proposal_only=True,
         )
 
 

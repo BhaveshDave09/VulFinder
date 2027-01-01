@@ -4,7 +4,6 @@ from __future__ import annotations
 
 import hashlib
 import operator
-import uuid
 from collections.abc import Callable
 from datetime import UTC, datetime
 from typing import Annotated, Any, TypedDict
@@ -37,6 +36,7 @@ from agents.state import (
     VerificationResult,
     WorkflowState,
 )
+from shared.enums import FindingProvenance, FindingStatus
 
 
 def _merge_usage(left: dict[str, int], right: dict[str, int]) -> dict[str, int]:
@@ -298,14 +298,29 @@ class VulFinderOrchestrator:
 
         def node_analysis(state: GraphState) -> dict[str, Any]:
             wf = state["workflow"]
+            findings_by_id = {f.finding_id: f for f in wf.findings}
             val, task, events, usage = self._run_with_retry(
                 self._analysis.name,
-                lambda: self._analysis.run(self._provider, wf.findings),
+                lambda: self._analysis.run(
+                    self._provider,
+                    wf.findings,
+                    recon=state.get("recon"),
+                    code_scan_notes=state.get("code_scan_notes", []),
+                    dynamic_scan_notes=state.get("dynamic_scan_notes", []),
+                ),
                 wf,
             )
             analyses: list[AnalysisResult] = list(val or [])
             for a in analyses:
-                if a.classification == "confirmed_deterministic":
+                source_finding = findings_by_id.get(a.finding_id)
+                # Never emit `finding_confirmed` solely from LLM classification — require
+                # deterministic provenance AND confirmed status on the source DB finding.
+                if (
+                    source_finding is not None
+                    and source_finding.provenance == FindingProvenance.DETERMINISTIC_SCAN
+                    and source_finding.status == FindingStatus.CONFIRMED
+                    and a.classification == "confirmed_deterministic"
+                ):
                     events.append(
                         _make_event(
                             workflow=wf,
@@ -330,7 +345,12 @@ class VulFinderOrchestrator:
             wf = state["workflow"]
             val, task, events, usage = self._run_with_retry(
                 self._solution.name,
-                lambda: self._solution.run(self._provider, wf.findings, state.get("analyses", [])),
+                lambda: self._solution.run(
+                    self._provider,
+                    wf.findings,
+                    state.get("analyses", []),
+                    recon=state.get("recon"),
+                ),
                 wf,
             )
             plans: list[RemediationPlan] = list(val or [])
@@ -517,7 +537,7 @@ class VulFinderOrchestrator:
                     "outcome": verification.outcome,
                     "reopened": verification.reopened,
                 },
-                dedup_key=f"verify-{remediation.remediation_id}-{uuid.uuid4().hex[:6]}",
+                dedup_key=f"verify-{remediation.remediation_id}-{verification.outcome}",
             )
         )
         return patch, verification, events

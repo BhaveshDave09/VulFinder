@@ -159,6 +159,15 @@ class PatchArtifact(BaseModel):
     tests_passed: bool | None = None
     scanners_rerun: list[str] = Field(default_factory=list)
     pull_request_url: str | None = None
+    proposal_only: bool = False
+
+
+class AttackSimulationPlan(BaseModel):
+    authorized_endpoints: list[str] = Field(default_factory=list)
+    recommended_profile: Literal["passive_only", "standard_dast", "authenticated_dast"] = (
+        "passive_only"
+    )
+    notes: list[str] = Field(default_factory=list)
 
 
 class VerificationResult(BaseModel):
@@ -181,6 +190,9 @@ class SecurityReportSummary(BaseModel):
     remediation_recommendations: list[str] = Field(default_factory=list)
     scan_limitations: list[str] = Field(default_factory=list)
     agent_execution_summary: list[dict[str, Any]] = Field(default_factory=list)
+    code_scan_notes: list[str] = Field(default_factory=list)
+    dynamic_scan_notes: list[str] = Field(default_factory=list)
+    evidence_digests: list[str] = Field(default_factory=list)
 
 
 class WorkflowState(BaseModel):

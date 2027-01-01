@@ -11,6 +11,8 @@ Security invariants:
 from __future__ import annotations
 
 import json
+import random
+import secrets
 import time
 from dataclasses import dataclass
 from typing import Protocol, TypeVar
@@ -37,9 +39,12 @@ class ModelUsage:
 
 
 def untrusted_data_block(label: str, content: str, *, max_chars: int = 12000) -> str:
-    """Wrap untrusted code/scanner/HTTP output so prompts treat it strictly as data."""
-    bounded = content[:max_chars]
-    return f'<UNTRUSTED_DATA label="{label}">\n{bounded}\n</UNTRUSTED_DATA>'
+    """Wrap untrusted code/scanner/HTTP output with a per-call random boundary nonce."""
+    nonce = secrets.token_hex(8)
+    tag = f"UNTRUSTED_DATA_{nonce}"
+    bounded = content[:max_chars].replace("</UNTRUSTED_DATA", "&lt;/UNTRUSTED_DATA")
+    bounded = bounded.replace(tag, "[REDACTED_BOUNDARY]")
+    return f'<{tag} label="{label}">\n{bounded}\n</{tag}>'
 
 
 class ModelProvider(Protocol):
@@ -112,8 +117,11 @@ class GeminiModelProvider:
             for attempt in range(self._max_retries + 1):
                 try:
                     response = client.post(url, headers=headers, json=body)
-                    if response.status_code >= 500 and attempt < self._max_retries:
-                        time.sleep(0.2 * (attempt + 1))
+                    if (
+                        response.status_code == 429 or response.status_code >= 500
+                    ) and attempt < self._max_retries:
+                        backoff = 0.2 * (2**attempt) + random.uniform(0.0, 0.1)
+                        time.sleep(backoff)
                         continue
                     if response.status_code >= 400:
                         raise ModelProviderError(
