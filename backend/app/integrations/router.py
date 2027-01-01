@@ -277,7 +277,9 @@ def select_repositories(
         )
     )
     if project is None:
-        raise AppError("Project not found.", code="NOT_FOUND", status_code=status.HTTP_404_NOT_FOUND)
+        raise AppError(
+            "Project not found.", code="NOT_FOUND", status_code=status.HTTP_404_NOT_FOUND
+        )
 
     created_summaries: list[SelectedTargetSummary] = []
     for full_name in payload.repository_full_names:
@@ -365,7 +367,9 @@ def register_github_webhook(
             status_code=status.HTTP_503_SERVICE_UNAVAILABLE,
         )
 
-    webhook_url = str(request.base_url).rstrip("/") + f"{settings.api_v1_prefix}/integrations/github/webhook"
+    webhook_url = (
+        str(request.base_url).rstrip("/") + f"{settings.api_v1_prefix}/integrations/github/webhook"
+    )
     cfg = dict(integration.config_json or {})
     cfg["webhook_registered"] = True
     cfg["webhook_url"] = webhook_url

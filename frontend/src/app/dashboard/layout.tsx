@@ -9,6 +9,8 @@ import { useAuth } from "@/lib/auth-context";
 
 const NAV_ITEMS = [
   { href: "/dashboard", label: "Overview" },
+  { href: "/dashboard/targets", label: "Targets" },
+  { href: "/dashboard/integrations", label: "Integrations" },
   { href: "/dashboard/profile", label: "Profile" },
   { href: "/dashboard/settings/organization", label: "Organization Settings" },
 ];

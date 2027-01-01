@@ -221,19 +221,19 @@ def validate_destination(
     """Validate URL syntax, scope allowlist, and EVERY DNS-resolved IP address."""
     scheme, hostname, port, path = validate_url_syntax(url)
 
-    if allowed_hosts is not None and not is_url_in_scope(
-        url,
-        allowed_hosts=allowed_hosts,
-        allowed_paths=allowed_paths or ("/",),
-    ):
-        raise EgressBlockedError(
-            f"Destination '{url}' is outside the authorized scan scope.",
-            code="OUT_OF_SCOPE",
-        )
-
-    # Check if hostname is already an IP literal.
+    # Check if hostname is already an IP literal before scope check so SSRF
+    # violations always report their specific egress error code.
     try:
         ip_obj = validate_ip_is_public(hostname)
+        if allowed_hosts is not None and not is_url_in_scope(
+            url,
+            allowed_hosts=allowed_hosts,
+            allowed_paths=allowed_paths or ("/",),
+        ):
+            raise EgressBlockedError(
+                f"Destination '{url}' is outside the authorized scan scope.",
+                code="OUT_OF_SCOPE",
+            )
         return ValidatedDestination(
             url=url,
             scheme=scheme,
@@ -245,6 +245,16 @@ def validate_destination(
     except EgressBlockedError as exc:
         if exc.code != "INVALID_IP":
             raise
+
+    if allowed_hosts is not None and not is_url_in_scope(
+        url,
+        allowed_hosts=allowed_hosts,
+        allowed_paths=allowed_paths or ("/",),
+    ):
+        raise EgressBlockedError(
+            f"Destination '{url}' is outside the authorized scan scope.",
+            code="OUT_OF_SCOPE",
+        )
 
     active_resolver = resolver or SystemDnsResolver()
     resolved = active_resolver.resolve(hostname)

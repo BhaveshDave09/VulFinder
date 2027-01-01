@@ -62,11 +62,14 @@ def verify_github_webhook_signature(
         return False
     if not signature_header.startswith("sha256="):
         return False
-    expected = "sha256=" + hmac.new(
-        webhook_secret.encode("utf-8"),
-        payload_body,
-        hashlib.sha256,
-    ).hexdigest()
+    expected = (
+        "sha256="
+        + hmac.new(
+            webhook_secret.encode("utf-8"),
+            payload_body,
+            hashlib.sha256,
+        ).hexdigest()
+    )
     return hmac.compare_digest(expected, signature_header.strip())
 
 

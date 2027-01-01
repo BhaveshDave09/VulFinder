@@ -104,6 +104,72 @@ export interface MessageResponse {
   dev_token?: string | null;
 }
 
+export type TargetVerificationMethod = "dns_txt" | "http_file";
+export type ScanPolicy = "passive_only" | "standard_dast" | "authenticated_dast";
+
+export interface GitHubInstallUrlResponse {
+  install_url: string;
+  state: string;
+  configured: boolean;
+  minimal_permissions: Record<string, string>;
+}
+
+export interface IntegrationResponse {
+  id: string;
+  organization_id: string;
+  provider: string;
+  external_account_id: string;
+  display_name: string;
+  is_enabled: boolean;
+  status: string;
+  permissions: Record<string, string>;
+  webhook_registered: boolean;
+  config_summary: Record<string, unknown>;
+  created_at: string;
+  updated_at: string;
+}
+
+export interface GitHubRepositoryResponse {
+  external_id: string;
+  full_name: string;
+  name: string;
+  owner_login: string;
+  html_url: string;
+  private: boolean;
+  default_branch: string;
+  latest_commit_sha: string | null;
+  latest_commit_message: string | null;
+  branches: string[];
+}
+
+export interface TargetResponse {
+  id: string;
+  organization_id: string;
+  project_id: string;
+  name: string;
+  target_type: string;
+  uri: string;
+  default_branch: string | null;
+  verification_status: string | null;
+  verification_method: string | null;
+  verification_instructions: Record<string, string> | null;
+  allowed_hosts: string[];
+  allowed_paths: string[];
+  scan_policy: string | null;
+  authorized_until: string | null;
+  metadata_summary: Record<string, unknown>;
+  created_at: string;
+  updated_at: string;
+}
+
+export interface VerifyTargetResponse {
+  target_id: string;
+  verified: boolean;
+  verification_status: string;
+  detail: string;
+  resolved_ips: string[];
+}
+
 const UNSAFE_METHODS = new Set(["POST", "PUT", "PATCH", "DELETE"]);
 let cachedCsrfToken: string | null = null;
 
@@ -263,5 +329,78 @@ export const apiClient = {
       method: "POST",
       headers: orgId ? { "X-Organization-Id": orgId } : undefined,
       body: JSON.stringify(payload),
+    }),
+
+  // Integrations (GitHub App)
+  listIntegrations: (orgId?: string) =>
+    request<IntegrationResponse[]>("/integrations", {
+      headers: orgId ? { "X-Organization-Id": orgId } : undefined,
+    }),
+  getGitHubInstallUrl: (orgId?: string) =>
+    request<GitHubInstallUrlResponse>("/integrations/github/install-url", {
+      headers: orgId ? { "X-Organization-Id": orgId } : undefined,
+    }),
+  listIntegrationRepos: (integrationId: string, orgId?: string) =>
+    request<GitHubRepositoryResponse[]>(`/integrations/${integrationId}/repositories`, {
+      headers: orgId ? { "X-Organization-Id": orgId } : undefined,
+    }),
+  selectRepositories: (
+    integrationId: string,
+    payload: { project_id: string; repository_full_names: string[] },
+    orgId?: string,
+  ) =>
+    request<unknown>(`/integrations/${integrationId}/repositories/select`, {
+      method: "POST",
+      headers: orgId ? { "X-Organization-Id": orgId } : undefined,
+      body: JSON.stringify(payload),
+    }),
+  registerWebhook: (integrationId: string, orgId?: string) =>
+    request<unknown>(`/integrations/${integrationId}/webhooks/register`, {
+      method: "POST",
+      headers: orgId ? { "X-Organization-Id": orgId } : undefined,
+    }),
+  revokeIntegration: (integrationId: string, orgId?: string) =>
+    request<IntegrationResponse>(`/integrations/${integrationId}/revoke`, {
+      method: "POST",
+      headers: orgId ? { "X-Organization-Id": orgId } : undefined,
+    }),
+
+  // Targets (Live websites & selected repos)
+  listTargets: (orgId?: string) =>
+    request<TargetResponse[]>("/targets", {
+      headers: orgId ? { "X-Organization-Id": orgId } : undefined,
+    }),
+  registerWebsiteTarget: (
+    payload: {
+      project_id: string;
+      name: string;
+      url: string;
+      verification_method: TargetVerificationMethod;
+      allowed_hosts: string[];
+      allowed_paths: string[];
+      scan_policy: ScanPolicy;
+      authorized_days?: number;
+    },
+    orgId?: string,
+  ) =>
+    request<TargetResponse>("/targets/website", {
+      method: "POST",
+      headers: orgId ? { "X-Organization-Id": orgId } : undefined,
+      body: JSON.stringify(payload),
+    }),
+  verifyTarget: (targetId: string, orgId?: string) =>
+    request<VerifyTargetResponse>(`/targets/${targetId}/verify`, {
+      method: "POST",
+      headers: orgId ? { "X-Organization-Id": orgId } : undefined,
+    }),
+  revokeTarget: (targetId: string, orgId?: string) =>
+    request<TargetResponse>(`/targets/${targetId}/revoke`, {
+      method: "POST",
+      headers: orgId ? { "X-Organization-Id": orgId } : undefined,
+    }),
+  deleteTarget: (targetId: string, orgId?: string) =>
+    request<void>(`/targets/${targetId}`, {
+      method: "DELETE",
+      headers: orgId ? { "X-Organization-Id": orgId } : undefined,
     }),
 };
